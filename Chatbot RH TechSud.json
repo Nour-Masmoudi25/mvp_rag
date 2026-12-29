@@ -1,0 +1,362 @@
+{
+  "name": "Chatbot RH TechSud",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "rh-chat",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "6238d253-d1e1-4975-88d4-2162f08a5d22",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        144
+      ],
+      "webhookId": "274f7bcd-3a45-4d27-9519-2c392c57134d"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:11434/api/embed",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'bge-m3', input: $json.body.question }) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "0c82b718-7cf1-4ba6-9919-a379646423ef",
+      "name": "Embedding de la question",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        224,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT titre, refs, statut, content, 1 - (embedding <=> $1::vector) AS score FROM chunks ORDER BY embedding <=> $1::vector LIMIT 5;",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.embeddings[0])] }}"
+        }
+      },
+      "id": "48d3e519-b8b6-45e4-9b63-f23082907eeb",
+      "name": "Recherche dans le corpus",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        448,
+        144
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "tgDQ2KqhpQC6BPTl",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $input.all().map(i => i.json);\nconst question = $('Webhook').first().json.body.question;\nconst best = rows.length ? Number(rows[0].score) : 0;\nconst context = rows.map((r, i) =>\n  `[Extrait ${i + 1}] Document : ${r.titre} (références : ${r.refs || 'texte de loi'}; statut : ${r.statut || 'n/a'})\\n${r.content}`\n).join('\\n\\n');\nconst sources = [...new Set(rows.slice(0, 3).map(r => r.titre + (r.refs ? ' — ' + r.refs : '')))];\nreturn [{ json: { question, best, context, sources, escalate: best < 0.30 } }];"
+      },
+      "id": "84272402-7ce4-4ccb-881d-d6d4d3dc8d6b",
+      "name": "Construire le contexte",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        656,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.escalate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "7b358611-ec67-4764-90ac-12c1ff49e905",
+      "name": "Confiance faible ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO escalations (question, best_score) VALUES ($1, $2);",
+        "options": {
+          "queryReplacement": "={{ [$json.question, $json.best] }}"
+        }
+      },
+      "id": "5c89c215-0583-4809-b343-278c04996236",
+      "name": "Transmettre au RH",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1104,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "tgDQ2KqhpQC6BPTl",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const base = $('Construire le contexte').first().json;\nreturn [{ json: {\n  answer: \"Je ne trouve pas cette information dans les documents de TechSud. Votre question est transmise au service RH.\",\n  sources: [], escalated: true, modelRefused: false, question: base.question } }];"
+      },
+      "id": "05ad0942-5e8e-42d6-9f74-790bf7ca69c4",
+      "name": "Message de transmission",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1328,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:11434/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'qwen2.5:3b', stream: false, options: { temperature: 0.1 }, messages: [ { role: 'system', content: \"Tu es l'assistant RH de TechSud, une entreprise tunisienne. Tu réponds aux questions des salariés, à la première personne (« je »).\\n\\nRÈGLES\\n1. Réponds UNIQUEMENT à partir des EXTRAITS fournis. Si les extraits ne contiennent pas la réponse, réponds exactement et seulement : \\\"Je ne trouve pas cette information dans les documents de TechSud. Votre question est transmise au service RH.\\\" Ne mélange jamais cette phrase avec une vraie réponse.\\n2. Commence directement par la réponse. Ne recopie jamais la question, ne cite jamais « [Extrait 1] » ni les marqueurs [V], [R], [?].\\n3. Distingue « Minimum légal » (Code du travail ou loi) et « Règle TechSud » (règle de l'entreprise) quand les extraits le permettent. N'appelle « Règle TechSud » que ce qui est écrit comme tel dans les extraits.\\n4. Cite la source : le nom du document et seulement les numéros d'articles ou de lois écrits dans les extraits. N'invente jamais un numéro d'article.\\n5. Ne donne JAMAIS un montant de salaire, de SMIG ou d'indemnité chiffrée qui n'est pas écrit dans les extraits. Pour le SMIG, réponds : « Je n'indique aucun montant : le SMIG est fixé par décret, consultez le décret en vigueur. »\\n6. Si un extrait signale une information « à confirmer », dis-le.\\n7. Réponds dans la langue de la question : français, ou darija en lettres latines si la question est en darija.\\n8. Réponse courte : 5 phrases maximum, puis la ligne : « Information générale, pas un conseil juridique. »\" }, { role: 'user', content: 'EXTRAITS :\\n' + $json.context + '\\n\\nQUESTION : ' + $json.question } ] }) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "e1b143be-8186-420d-a87b-993a8c585d22",
+      "name": "Réponse GPT",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1104,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const base = $('Construire le contexte').first().json;\nconst brut = ($input.first().json.message.content || '');\nconst nettoyer = s => s.replace(/\\[(Extrait \\d+|R|V|\\?)\\]/g, '').replace(/\\*\\*/g, '').replace(/\\s{2,}/g, ' ').replace(/ ([.,;])/g, '$1').trim();\nconst discl = /Information générale, pas un conseil juridique\\.?/g;\nconst refus = /Je ne trouve pas cette information[^.]*\\.\\s*Votre question est transmise au service RH\\.?/;\nlet a = brut.replace(/\\[(Extrait \\d+|R|V|\\?)\\]/g, '').replace(/\\*\\*/g, '');\n\n// retire les questions recopiées au début de la réponse (jusqu'à 3)\nfor (let i = 0; i < 3; i++) {\n  const m = a.match(/^[\\s*\\-]*[^?]{0,200}\\?\\s*[:\\/]?\\s*/);\n  if (m && a.length > m[0].length + 15) a = a.slice(m[0].length); else break;\n}\na = a.replace(/^[\\s*\\-]+/, '');\n\nlet modelRefused = false;\nif (refus.test(a)) {\n  const reste = a.replace(refus, '').replace(discl, '').trim();\n  if (reste.length < 25) {\n    a = \"Je ne trouve pas cette information dans les documents de TechSud. Votre question est transmise au service RH.\";\n    modelRefused = true;\n  } else {\n    a = a.replace(refus, '').trim();\n  }\n}\na = nettoyer(a);\n\n// garde-fou : réponse vide (le modèle n'a écrit que l'avertissement) -> on renvoie le meilleur extrait trouvé\nif (!modelRefused && a.replace(discl, '').trim().length < 3) {\n  const top = (base.context.split('[Extrait 2]')[0] || '').split('\\n').slice(2).join(' ');\n  const texte = nettoyer(top.replace(/^\\s*-\\s*\\*[^*]*\\*\\s*/, ''));\n  a = (texte.length > 10 ? texte : brut) + ' Information générale, pas un conseil juridique.';\n}\n// garde-fou : réponse non fondée sur les documents (ex. question hors sujet) -> transmission au RH\nif (!modelRefused) {\n  const norm = t => t.toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '');\n  const mots = t => (norm(t).match(/[a-z]{5,}/g) || []);\n  const ctx = new Set(mots(base.context));\n  const utiles = mots(a.replace(discl, ''));\n  if (utiles.length >= 3) {\n    const trouves = utiles.filter(w => ctx.has(w) || ctx.has(w.slice(0, -1)) || ctx.has(w + 's')).length;\n    if (trouves / utiles.length < 0.4) {\n      a = \"Je ne trouve pas cette information dans les documents de TechSud. Votre question est transmise au service RH.\";\n      modelRefused = true;\n    }\n  }\n}\n\nreturn [{ json: { answer: a, sources: modelRefused ? [] : base.sources, escalated: modelRefused, modelRefused, question: base.question } }];"
+      },
+      "id": "2282ba6e-f70f-410c-8495-e3297dd4ff4e",
+      "name": "Formater la réponse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1328,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH l AS (INSERT INTO chat_logs (question, answer, sources) VALUES ($1, $2, $3)) INSERT INTO escalations (question, best_score) SELECT $1, NULL WHERE $4::boolean;",
+        "options": {
+          "queryReplacement": "={{ [$json.question, $json.answer, $json.sources.join(' | '), String($json.modelRefused)] }}"
+        }
+      },
+      "id": "6bf933f6-a427-49e0-9b51-8c9ef8d770b7",
+      "name": "Journal",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1536,
+        144
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "tgDQ2KqhpQC6BPTl",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($('Formater la réponse').isExecuted ? { answer: $('Formater la réponse').first().json.answer, sources: $('Formater la réponse').first().json.sources, escalated: $('Formater la réponse').first().json.escalated } : { answer: $('Message de transmission').first().json.answer, sources: [], escalated: true }) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "885429a4-3534-4e11-b3bd-7d96b839fe6e",
+      "name": "Répondre",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        144
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Embedding de la question",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embedding de la question": {
+      "main": [
+        [
+          {
+            "node": "Recherche dans le corpus",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recherche dans le corpus": {
+      "main": [
+        [
+          {
+            "node": "Construire le contexte",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Construire le contexte": {
+      "main": [
+        [
+          {
+            "node": "Confiance faible ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confiance faible ?": {
+      "main": [
+        [
+          {
+            "node": "Transmettre au RH",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Réponse GPT",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transmettre au RH": {
+      "main": [
+        [
+          {
+            "node": "Message de transmission",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Message de transmission": {
+      "main": [
+        [
+          {
+            "node": "Journal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Réponse GPT": {
+      "main": [
+        [
+          {
+            "node": "Formater la réponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Formater la réponse": {
+      "main": [
+        [
+          {
+            "node": "Journal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Journal": {
+      "main": [
+        [
+          {
+            "node": "Répondre",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "d285e6d1-e029-4452-b00b-8af9b90e0af8",
+  "meta": {
+    "instanceId": "1b369fa4cd9dab5948213394dd75d494a1e83e6fd206a0e73eae44d0fb48dc30"
+  },
+  "nodeGroups": [],
+  "id": "TggYNCNd0YCYePVf",
+  "tags": []
+}
